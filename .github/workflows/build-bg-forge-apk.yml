@@ -1,0 +1,139 @@
+name: Build & Publish BG Forge NeoForge APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: 'Launcher display name (do not include ZalithLauncher or ZL)'
+        default: 'BG Forge'
+        required: true
+      arch:
+        description: 'CPU architecture (arm64 = modern phones ~175 MB, all = Universal ~350 MB)'
+        type: choice
+        default: 'all'
+        options:
+          - all
+          - arm64
+          - arm
+          - x86_64
+      ram_mb:
+        description: 'Default low-RAM Java heap in MB (1536 recommended)'
+        default: '1536'
+        required: true
+      render_scale:
+        description: 'Default GPU render scale % (75 = fast FPS on mid-range GPUs)'
+        default: '75'
+        required: true
+      publish_release:
+        description: 'Publish APK publicly to GitHub Releases'
+        type: boolean
+        default: true
+      release_tag:
+        description: 'Public release tag (e.g. v1.0.0)'
+        default: 'v1.0.0'
+        required: true
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout BG Forge Kit
+        uses: actions/checkout@v4
+        with:
+          path: bg-forge
+
+      - name: Clone ZalithLauncher2 (GPL-3.0 NeoForge Engine)
+        run: git clone --depth 1 --recursive https://github.com/ZalithLauncher/ZalithLauncher2.git zalith2
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Pillow for icon generation
+        run: python3 -m pip install --quiet pillow
+
+      - name: Apply BG Forge Fast/Low-RAM Patch & Custom Icon
+        env:
+          BG_APP_NAME: ${{ inputs.app_name || 'BG Forge' }}
+          BG_RAM_MB: ${{ inputs.ram_mb || '1536' }}
+          BG_RENDER_SCALE: ${{ inputs.render_scale || '75' }}
+        run: bash bg-forge/scripts/apply_bg_forge.sh zalith2
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v5
+
+      - name: Setup Rust toolchain (all Android ABIs for Universal support)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+
+      - name: Install cargo-ndk
+        run: |
+          version="4.1.2"
+          curl -sL "https://github.com/bbqsrc/cargo-ndk/releases/download/v${version}/cargo-ndk-x86_64-unknown-linux-gnu-v${version}.tgz" | tar xz -C "$HOME/.cargo/bin" --strip-components=1
+          chmod +x "$HOME/.cargo/bin"/cargo-ndk*
+
+      - name: Setup Android NDK
+        run: |
+          ndk=$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -1)
+          if [ -z "$ndk" ] || [ ! -f "$ndk/source.properties" ]; then
+            yes | sdkmanager --install "ndk;27.0.12077973" > /dev/null
+            ndk=$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)
+          fi
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+
+      - name: Build Signed NeoForge APK (${{ inputs.arch || 'all' }})
+        working-directory: zalith2
+        env:
+          CURSEFORGE_API_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
+        run: |
+          chmod +x gradlew
+          ./gradlew ZalithLauncher:assembleDebug -Darch=${{ inputs.arch || 'all' }}
+
+      - name: Prepare Clean Release APK Filename
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || 'v1.0.0' }}
+          BUILD_ARCH: ${{ inputs.arch || 'all' }}
+        run: |
+          mkdir -p release-out
+          src_apk=$(ls zalith2/ZalithLauncher/build/outputs/apk/debug/*.apk | head -n 1)
+          suffix=$( [ "$BUILD_ARCH" = "all" ] && echo "universal" || echo "$BUILD_ARCH" )
+          cp "$src_apk" "release-out/BG-Forge-${RELEASE_TAG}-${suffix}.apk"
+          ls -lh release-out/
+
+      - name: Upload Single Signed APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bg-forge-${{ inputs.arch || 'all' }}-apk
+          path: release-out/*.apk
+          if-no-files-found: error
+
+      - name: Publish Public GitHub Release
+        if: ${{ inputs.publish_release == true }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag || 'v1.0.0' }}
+          name: "BG Forge ${{ inputs.release_tag || 'v1.0.0' }}"
+          body: |
+            ## BG Forge ${{ inputs.release_tag || 'v1.0.0' }} - Fast, Low-RAM NeoForge Launcher for Android
+            *Unofficial GPL-3.0 modified build by **Bhavishya**, based on ZalithLauncher2.*
+
+            ### What's Included
+            - **Real NeoForge & Kotlin for Forge support** (ARM64/Universal Java 21/25 + LWJGL 3.3.6 + Turnip/MobileGlues Vulkan)
+            - **Direct Mod & Shader Downloads:** Built-in **Modrinth**, **CurseForge**, and **MCIM** browser for 1-tap Mods, Shaders, Resource Packs, and Modpacks
+            - **Low-RAM JVM tuning:** `1536 MB` default heap + G1GC (`-XX:+UseStringDeduplication`, `-XX:MaxGCPauseMillis=35`)
+            - **High-FPS GPU tuning:** `75%` default render scale + Sustained Performance Mode
+            - **Direct `.apk` download below** - tap to install (no unzipping needed!)
+          files: release-out/*.apk
